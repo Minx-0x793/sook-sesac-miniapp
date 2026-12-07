@@ -111,6 +111,63 @@ class MarketAnalysisTests(unittest.TestCase):
             data.assert_not_called()
         self.chat.assert_not_called()
 
+    def test_beverage_sales_questions_are_not_recipe_requests(self):
+        for question in (
+            "청파동에서 커피 매출이 어떤지 알려 주세요.",
+            "청파동 카페의 음료 매출을 비교해 주세요.",
+            "청파동에서 라떼를 파는 카페의 상권을 알려 주세요.",
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(self.analyze(question)["kind"], "analysis")
+        for beverage in ("커피", "음료", "라떼"):
+            self.assertFalse(app.is_recipe_request(f"청파동의 {beverage} 매출을 알려 주세요."))
+
+    def test_manufacturing_requests_do_not_depend_on_product_names(self):
+        with patch("app.load_market_data") as data:
+            for question in (
+                "청파동 카페에서 딸기 스무디 만드는 법을 알려 주세요.",
+                "청파동 카페에서 말차를 만드는 방법을 알려 주세요.",
+                "라떼 제조 방법을 알려 주세요.",
+                "음료 조리법을 알려 주세요.",
+                "카페 사업 계획서 만드는 방법과 커피 제조법을 알려 주세요.",
+            ):
+                with self.subTest(question=question):
+                    self.assertEqual(self.analyze(question)["message"], app.TOPIC_HELP)
+            data.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_business_plan_creation_remains_an_app_question(self):
+        for question in (
+            "청파동 카페 사업 계획서를 만드는 방법과 매출을 알려 주세요.",
+            "청파동 카페 창업계획서 만드는 법과 상권 분석을 알려 주세요.",
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(self.analyze(question)["kind"], "analysis")
+
+    def test_metropolitan_names_particles_and_compact_addresses_are_outside_seoul(self):
+        with patch("app.load_market_data") as data:
+            for question in (
+                "부산", "인천", "대구", "광주", "대전", "울산", "세종",
+                "부산광역시", "세종특별자치시", "인천광역시의 카페 매출을 알려 주세요.",
+                "부산 해운대구의 카페 매출을 알려 주세요.",
+                "부산은 카페 창업에 어떤가요?", "인천도 카페 창업에 어떤가요?",
+                "부산해운대구 카페 매출을 알려 주세요.", "부산해운대구의 카페 매출을 알려 주세요.",
+            ):
+                with self.subTest(question=question):
+                    self.assertTrue(self.analyze(question)["message"].startswith("서울 밖"))
+            data.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_seoul_names_and_sejong_ro_are_not_outside_regions(self):
+        for question in (
+            "서울 용산구 청파동 카페 매출을 알려 주세요.",
+            "서울시 용산구 청파동 카페 매출을 알려 주세요.",
+            "서울특별시 용산구 청파동 카페 매출을 알려 주세요.",
+            "서울 종로구 사직동에서 세종로 근처 카페의 매출을 알려 주세요.",
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(self.analyze(question)["kind"], "analysis")
+
     def test_industry_notice_precedes_period_and_region_checks(self):
         for question in (
             "2026년 2분기 없는동의 매출을 비교해 주세요.",
@@ -280,6 +337,23 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(len(screen.metric), 3)
         self.assertEqual(screen.metric[0].value, "2,833,570,000원")
         self.assertTrue(any("배경으로 언급한 시점" in block.value for block in screen.info))
+        self.chat.assert_not_called()
+
+    def test_sales_manufacturing_and_city_alias_notices_on_screen(self):
+        screen = AppTest.from_file(str(app.Path(app.__file__)), default_timeout=30).run()
+        screen.text_area[0].set_value("청파동에서 커피 매출이 어떤지 알려 주세요.")
+        screen.button[0].click().run()
+        self.assertEqual(len(screen.exception), 0)
+        self.assertEqual(len(screen.metric), 3)
+        for question, expected in (
+            ("청파동 카페에서 딸기 스무디 만드는 법을 알려 주세요.", "서울 상권"),
+            ("부산은 카페 창업에 어떤가요?", "서울 밖"),
+        ):
+            screen.text_area[0].set_value(question)
+            screen.button[0].click().run()
+            self.assertEqual(len(screen.exception), 0)
+            self.assertEqual(len(screen.metric), 0)
+            self.assertTrue(any(expected in block.value for block in screen.info))
         self.chat.assert_not_called()
 
 

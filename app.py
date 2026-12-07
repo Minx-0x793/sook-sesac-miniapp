@@ -107,6 +107,25 @@ def find_industry(question, rows):
     return next(iter(found)) if len(found) == 1 else None
 
 
+def is_recipe_request(question):
+    """제품명 대신 레시피·조리·제조 방법을 요청하는 표현을 확인합니다."""
+    # 계획서 작성은 상권 앱 이용 질문으로 유지합니다.
+    question = re.sub(r"(?:(?:창업|사업)\s*)?계획서(?:을|를)?\s*만드는\s*(?:법|방법)", "", question)
+    return bool(re.search(r"레시피|(?:조리|제조)\s*(?:법|방법)|만드는\s*(?:법|방법)", question))
+
+
+def is_outside_seoul(question):
+    """서울 밖 지역의 정식 이름·약칭·조사·붙여 쓴 구·군을 확인합니다."""
+    region_names = r"부산|인천|대구|광주|대전|울산|세종|제주|경기도|강원도|충청북도|충청남도|충북|충남|전라북도|전라남도|전북|전남|경상북도|경상남도|경북|경남"
+    suffix = r"(?:광역시|특별자치시|특별자치도|특별시|도|시)?"
+    ending = r"(?:[\s,.?!()]|$|(?:에서|에|의|과|와|은|는|도|을|를|이|가)(?=[\s,.?!()]|$))"
+    boundary = r"(?=" + ending + r"|[가-힣]+(?:구|군)(?=" + ending + r"))"
+    if re.search(r"(?<![가-힣])(?:" + region_names + ")" + suffix + boundary, question):
+        return True
+    cities = re.findall(r"(?<![가-힣])([가-힣]{2,}시)(?=[\s,.]|$)", question)
+    return any(city not in {"서울시", "서울특별시"} for city in cities)
+
+
 def find_requested_periods(question, today=None):
     """명시적인 참고·배경 시점은 제외하고 실제 요청의 연·분기를 묶습니다."""
     today = today or datetime.now(ZoneInfo("Asia/Seoul")).date()
@@ -214,11 +233,9 @@ def feature_1(text, use_solar=True):
     question = text.strip()
     if not question:
         return notice("입력 칸이 비어 있습니다. 지역과 업종을 적은 뒤 다시 누르세요.")
-    cities = re.findall(r"(?<![가-힣])([가-힣]{2,}시)(?=[\s,.]|$)", question)
-    outside_seoul = re.search(r"(?<![가-힣])(부산|인천|대구|광주|대전|울산|세종|제주|경기도|강원도|충청북도|충청남도|충북|충남|전라북도|전라남도|전북|전남|경상북도|경상남도|경북|경남)(?:광역시|특별자치시|특별자치도|도|시)?(?=에서|에|의|과|와|[\s,.(]|$)", question)
-    if any(city not in {"서울시", "서울특별시"} for city in cities) or outside_seoul:
+    if is_outside_seoul(question):
         return notice("서울 밖 지역의 자료는 제공하지 않습니다. " + TOPIC_HELP)
-    if re.search(r"레시피|조리법|(?:케이크|쿠키|빵|커피|음료|초콜릿|라떼)(?:을|를)?\s*만드는\s*(법|방법)", question):
+    if is_recipe_request(question):
         return notice(TOPIC_HELP)
 
     metadata, rows = load_market_data()
@@ -294,6 +311,80 @@ def feature_1(text, use_solar=True):
         "comparisons": comparisons, "comparison_reason": comparison_reason,
         "limitations": limitations, "insights": list(insights.values()), "solar_status": solar_status,
     }
+
+
+@lru_cache(maxsize=1)
+def load_map_data():
+    data = json.loads((DATA_DIR / "map_locations.json").read_text(encoding="utf-8"))
+    if data["metadata"]["source_crs"] != "EPSG:5181":
+        raise ValueError("지원하지 않는 지도 좌표계입니다.")
+    if len(data["regions"]) != data["metadata"]["region_count"] or len(data["markets"]) != data["metadata"]["market_count"]:
+        raise ValueError("지도 자료의 행 수가 출처 기록과 다릅니다.")
+    for point in data["regions"] + data["markets"]:
+        if not (170000 < point["x"] < 230000 and 420000 < point["y"] < 480000):
+            raise ValueError("서울 범위의 정상 지도 좌표가 아닙니다.")
+    for region in data["regions"]:
+        region["district"] = DISTRICTS[region["code"][:5]]
+    return data
+
+
+def feature_2(text):
+    """행정동 중심과 해당 동의 공식 상권 대표 위치를 조회합니다."""
+    question = text.strip()
+    help_text = "서울 지역의 지도와 상권 위치를 보여 드립니다. 예: 서울 용산구 청파동의 지도와 상권 위치를 보여 주세요."
+    if not question:
+        return notice("지도 입력 칸이 비어 있습니다. 서울의 자치구와 행정동을 적어 주세요.")
+    cities = re.findall(r"(?<![가-힣])([가-힣]{2,}시)(?=[\s,.]|$)", question)
+    outside = re.search(r"(?<![가-힣])(부산|인천|대구|광주|대전|울산|세종|제주|경기도|강원도|충청북도|충청남도|충북|충남|전라북도|전라남도|전북|전남|경상북도|경상남도|경북|경남)(?:광역시|특별자치시|특별자치도|도|시)?(?=에서|에|의|과|와|[\s,.(]|$)", question)
+    if outside or any(city not in {"서울시", "서울특별시"} for city in cities):
+        return notice("서울 밖 지역의 지도 자료는 제공하지 않습니다. " + help_text)
+    bare_region = re.fullmatch(r"(?:서울(?:특별시|시)?\s*)?(?:[가-힣]+구\s*)?[가-힣0-9·.]+동", question)
+    if re.search(r"레시피|조리법|만드는\s*(법|방법)", question) or (not bare_region and not re.search(r"지도|상권|위치|맵", question)):
+        return notice(help_text)
+    try:
+        data = load_map_data()
+    except (OSError, ValueError, KeyError, TypeError):
+        return notice("지도 위치 자료를 불러오지 못했습니다. 데이터 파일을 확인한 뒤 다시 눌러 주세요.")
+    try:
+        region_codes = find_regions(question, data["regions"])
+    except ValueError as error:
+        return notice(str(error))
+    if len(region_codes) != 1:
+        return notice("지도에서 볼 서울 행정동 한 곳을 정확히 적어 주세요. " + help_text)
+    region = next(r for r in data["regions"] if r["code"] == region_codes[0])
+    markets = [m for m in data["markets"] if m["region_code"] == region["code"]]
+    return {"kind": "map", "region": region, "markets": markets, "metadata": data["metadata"]}
+
+
+def build_map_html(report):
+    # 외부 자료는 JSON과 텍스트로만 전달하며 HTML·스크립트로 해석하지 않습니다.
+    payload = json.dumps({"region": report["region"], "markets": report["markets"]}, ensure_ascii=False, allow_nan=False)
+    payload = payload.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    template = (Path(__file__).resolve().parent / "templates" / "market_map.html").read_text(encoding="utf-8")
+    return template.replace("__MAP_DATA__", payload)
+
+
+def show_map(report):
+    if report["kind"] == "notice":
+        st.info(report["message"])
+        return
+    region = report["region"]
+    st.subheader(f"{region['district']} {region['name']} 지도")
+    st.caption("표시는 상권의 대표 위치이며 경계를 뜻하지 않습니다. 점을 누르면 상권 이름과 유형을 볼 수 있습니다.")
+    if not report["markets"]:
+        st.info("이 행정동에 연결된 상권 위치 자료가 없습니다. 행정동 중심만 표시합니다.")
+    try:
+        st.iframe(build_map_html(report), height=620, alt=f"{region['district']} {region['name']} 지도와 상권 위치")
+    except (OSError, ValueError, KeyError, TypeError):
+        st.error("지도 화면을 만들지 못했습니다. 지도 자료와 화면 파일을 확인해 주세요.")
+        return
+    if report["markets"]:
+        st.dataframe([{"상권 이름": m["name"], "유형": m["type"], "상권 코드": m["code"]} for m in report["markets"]], hide_index=True)
+    with st.expander("지도 출처와 기준"):
+        st.write(f"{report['metadata']['provider']} · 위치 자료 수집일: {report['metadata']['collected_on']}")
+        st.write(report["metadata"]["reference_date"])
+        st.markdown(f"[행정동 중심 자료]({report['metadata']['sources']['regions']['url']}) · [상권 위치 자료]({report['metadata']['sources']['markets']['url']})")
+        st.write("배경 지도: OpenStreetMap. 지도·상권 위치는 업종별 매출 자료와 별도로 제공됩니다.")
 
 
 def error_text(error):
@@ -379,6 +470,17 @@ def main():
         st.session_state["analysis"] = run_feature(feature_1, text)
     if st.session_state.get("analysis"):
         show_analysis(st.session_state["analysis"])
+
+    st.divider()
+    st.header("지역 지도와 상권 위치")
+    st.write("서울의 행정동을 입력하면 외부 지도 위에 공식 상권 위치를 표시합니다.")
+    with st.form("map_question"):
+        map_text = st.text_area("지도를 볼 지역 또는 질문", placeholder="서울 용산구 청파동의 지도와 상권 위치를 보여 주세요.", max_chars=1000)
+        map_submitted = st.form_submit_button("지도 보기")
+    if map_submitted:
+        st.session_state["map_result"] = feature_2(map_text)
+    if st.session_state.get("map_result"):
+        show_map(st.session_state["map_result"])
 
 
 if __name__ == "__main__":

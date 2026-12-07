@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>서울 지역 지도와 상권 위치</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    body { margin: 0; color: #172b36; font: 14px/1.5 sans-serif; }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 8px 0; }
+    button, .toolbar a { border: 1px solid #b5c4ca; border-radius: 6px; background: #fff; color: #172b36; padding: 6px 10px; text-decoration: none; cursor: pointer; }
+    #status { padding: 6px 0; min-height: 22px; }
+    #status[data-error="true"] { color: #9b4115; }
+    #map { height: 480px; border: 1px solid #d5dfe2; border-radius: 8px; }
+    #legend { display: flex; flex-wrap: wrap; gap: 14px; padding: 8px 0; }
+    .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; }
+    .map-popup strong { display: block; }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <strong id="region-label"></strong>
+    <button id="reset-view" type="button">요청 지역으로 돌아가기</button>
+    <a id="external-map" target="_blank" rel="noopener noreferrer">외부 지도 열기</a>
+  </div>
+  <div id="status" role="status" aria-live="polite">외부 지도를 불러오는 중입니다.</div>
+  <div id="map" role="region" aria-label="요청 지역의 지도와 상권 위치"></div>
+  <div id="legend" aria-label="상권 유형 범례"></div>
+  <script id="map-data" type="application/json">__MAP_DATA__</script>
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/proj4@2.12.1/dist/proj4.js"></script>
+  <script>
+    const data = JSON.parse(document.getElementById('map-data').textContent);
+    const status = document.getElementById('status');
+    const label = `${data.region.district} ${data.region.name}`;
+    const external = document.getElementById('external-map');
+    document.getElementById('region-label').textContent = label;
+    external.href = `https://www.openstreetmap.org/search?query=${encodeURIComponent('서울 ' + label)}`;
+    function showError(message) { status.textContent = message; status.dataset.error = 'true'; }
+    if (typeof L === 'undefined' || typeof proj4 === 'undefined') {
+      showError('지도 도구를 불러오지 못했습니다. 인터넷 연결을 확인하거나 외부 지도 열기를 눌러 주세요.');
+    } else {
+      // 서울시 원본 PRJ의 EPSG:5181 정의를 사용해 경도·위도로 변환합니다.
+      const sourceCRS = '+proj=tmerc +lat_0=38 +lon_0=127 +k=1 +x_0=200000 +y_0=500000 +ellps=GRS80 +units=m +no_defs';
+      function latlng(point) {
+        const [longitude, latitude] = proj4(sourceCRS, 'EPSG:4326', [point.x, point.y]);
+        return [latitude, longitude];
+      }
+      const center = latlng(data.region);
+      const map = L.map('map', {scrollWheelZoom: false}).setView(center, 15);
+      // 모든 상권 점을 볼 수 있도록 확대 배율만 조절하고 중심은 요청 지역으로 유지합니다.
+      const positions = data.markets.map(latlng);
+      const latitudeSpan = Math.max(0.001, ...positions.map(p => Math.abs(p[0] - center[0])));
+      const longitudeSpan = Math.max(0.001, ...positions.map(p => Math.abs(p[1] - center[1])));
+      const bounds = L.latLngBounds(
+        [center[0] - latitudeSpan, center[1] - longitudeSpan],
+        [center[0] + latitudeSpan, center[1] + longitudeSpan]
+      );
+      const initialZoom = Math.min(15, map.getBoundsZoom(bounds, false, L.point(40, 40)));
+      map.setView(center, initialZoom);
+      external.href = `https://www.openstreetmap.org/#map=${initialZoom}/${center[0]}/${center[1]}`;
+      document.getElementById('reset-view').onclick = () => map.setView(center, initialZoom);
+      let loadedTiles = 0;
+      const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> 기여자',
+        referrerPolicy: 'strict-origin-when-cross-origin'
+      }).addTo(map);
+      tiles.on('tileload', () => {
+        loadedTiles += 1;
+        if (loadedTiles === 1 && status.dataset.error !== 'true') {
+          status.textContent = `요청 지역 중심 · 공식 상권 위치 ${data.markets.length}곳`;
+        }
+      });
+      tiles.on('tileerror', () => showError('배경 지도 일부를 불러오지 못했습니다. 상권 표시는 유지되며 외부 지도에서도 지역을 확인할 수 있습니다.'));
+      setTimeout(() => {
+        if (!loadedTiles) showError('배경 지도가 응답하지 않습니다. 인터넷 연결을 확인하거나 외부 지도 열기를 눌러 주세요.');
+      }, 12000);
+      const colors = {'골목상권': '#187d83', '발달상권': '#d56632', '전통시장': '#8052b3', '관광특구': '#b18a08'};
+      const popup = (name, detail) => {
+        const root = document.createElement('div');
+        root.className = 'map-popup';
+        const title = document.createElement('strong');
+        title.textContent = name;
+        const subtitle = document.createElement('span');
+        subtitle.textContent = detail;
+        root.append(title, subtitle);
+        return root;
+      };
+      L.circleMarker(center, {radius: 10, color: '#1c437d', fillColor: '#fff', fillOpacity: 1, weight: 3})
+        .addTo(map).bindPopup(popup(label, '요청한 행정동의 공식 중심 좌표'));
+      for (const market of data.markets) {
+        const tooltip = document.createElement('span');
+        tooltip.textContent = market.name;
+        L.circleMarker(latlng(market), {
+          radius: 7, color: '#fff', weight: 1.5, fillColor: colors[market.type] || '#596975', fillOpacity: 0.95
+        }).addTo(map).bindTooltip(tooltip, {direction: 'top'})
+          .bindPopup(popup(market.name, `${market.type} · 상권 코드 ${market.code}`));
+      }
+      const legend = document.getElementById('legend');
+      for (const type of ['행정동 중심', ...new Set(data.markets.map(market => market.type))]) {
+        const item = document.createElement('span');
+        const swatch = document.createElement('span');
+        swatch.className = 'swatch';
+        swatch.style.background = type === '행정동 중심' ? '#1c437d' : colors[type] || '#596975';
+        item.append(swatch, document.createTextNode(type));
+        legend.append(item);
+      }
+    }
+  </script>
+</body>
+</html>
