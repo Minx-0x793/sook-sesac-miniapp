@@ -7,6 +7,7 @@
 import json
 import os
 import unittest
+from datetime import date
 from unittest.mock import patch
 
 import requests
@@ -92,6 +93,79 @@ class MarketAnalysisTests(unittest.TestCase):
 
     def test_non_seoul_region_with_same_dong_name_is_rejected(self):
         self.assertIn("서울 밖", self.analyze("부산 사직동 카페 창업을 검토해 주세요.")["message"])
+
+    def test_non_seoul_notice_precedes_recipe_notice(self):
+        with patch("app.load_market_data") as data:
+            for question in ("부산 사직동 카페의 커피 레시피를 알려 주세요.", "인천에서 케이크 만드는 방법을 알려 주세요."):
+                with self.subTest(question=question):
+                    self.assertTrue(self.analyze(question)["message"].startswith("서울 밖"))
+            data.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_recipe_detection_allows_business_plan_requests(self):
+        report = self.analyze("용산구 청파동 카페 창업 계획서 만드는 방법과 상권 분석을 알려 주세요.")
+        self.assertEqual(report["kind"], "analysis")
+        with patch("app.load_market_data") as data:
+            for question in ("청파동 카페에서 커피를 만드는 방법을 알려 주세요.", "청파동 카페의 레시피를 알려 주세요.", "케이크 조리법을 알려 주세요."):
+                self.assertEqual(self.analyze(question)["message"], app.TOPIC_HELP)
+            data.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_industry_notice_precedes_period_and_region_checks(self):
+        for question in (
+            "2026년 2분기 없는동의 매출을 비교해 주세요.",
+            "2026년 2분기 청파동의 카페와 제과점 매출을 비교해 주세요.",
+            "카페와 제과점 창업을 비교해 주세요.",
+            "청파동의 우주선 제조업 매출을 알려 주세요.",
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(self.analyze(question)["message"], app.INDUSTRY_HELP)
+        self.chat.assert_not_called()
+
+    def test_aliases_of_one_industry_are_not_treated_as_multiple_industries(self):
+        report = self.analyze("청파동의 카페, 커피-음료 업종 매출을 비교해 주세요.")
+        self.assertEqual(report["kind"], "analysis")
+        self.assertEqual(report["target"]["industry"], "커피-음료")
+
+    def test_background_dates_do_not_replace_requested_period(self):
+        for question in (
+            "2024년 2분기 기사를 읽었어요. 2025년 4분기 청파동 카페 매출을 분석해 주세요.",
+            "2025년 4분기 청파동 카페 매출을 분석해 주세요. 2024년 2분기는 참고만 해 주세요.",
+            "2024년에 카페를 창업했어요. 청파동 카페 상권을 분석해 주세요.",
+            "예시: 2024년 2분기. 2025년 4분기 청파동 카페 매출을 분석해 주세요.",
+            "작년 같은 분기 기사를 봤어요. 2025년 4분기 청파동 카페 매출을 분석해 주세요.",
+            "2024년 기사를 읽었어요. 4분기 청파동 카페 매출을 분석해 주세요.",
+        ):
+            with self.subTest(question=question):
+                report = self.analyze(question)
+                self.assertEqual(report["kind"], "analysis")
+                self.assertEqual(report["target"]["period"], "20254")
+                self.assertTrue(any("배경으로 언급한 시점" in text for text in report["limitations"]))
+        self.chat.assert_not_called()
+
+    def test_unavailable_requested_dates_are_still_rejected(self):
+        for question, expected in (
+            ("2024년 2분기 기사를 읽었어요. 2026년 4분기 청파동 카페 매출을 분석해 주세요.", "2026년 4분기"),
+            ("2025년 4분기와 2024년 4분기 청파동 카페 매출을 비교해 주세요.", "2024년 4분기"),
+            ("2025년 2분기와 4분기 청파동 카페 매출을 비교해 주세요.", "2025년 2분기"),
+            ("2026년 4분기 청파동 카페 매출을 분석하고 이전 자료는 참고만 해 주세요.", "2026년 4분기"),
+        ):
+            with self.subTest(question=question):
+                report = self.analyze(question)
+                self.assertEqual(report["kind"], "notice")
+                self.assertIn("요청한 시점의 자료가 없습니다", report["message"])
+                self.assertIn(expected, report["message"])
+        self.chat.assert_not_called()
+
+    def test_relative_periods_use_korean_current_date_or_explicit_reference(self):
+        for question, expected, ignored in (
+            ("작년 같은 분기 청파동 카페 매출을 분석해 주세요.", [(2025, 4)], False),
+            ("올해 4분기 청파동 카페 매출을 분석해 주세요.", [(2026, 4)], False),
+            ("2025년 4분기와 전년 같은 분기 매출을 비교해 주세요.", [(2025, 4), (2024, 4)], False),
+            ("작년에 창업했어요. 2025년 4분기 매출을 분석해 주세요.", [(2025, 4)], True),
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(app.find_requested_periods(question, today=date(2026, 12, 7)), (expected, ignored))
 
     def test_ambiguous_dong_requires_district(self):
         self.assertEqual(self.analyze("신사동 카페 상권을 분석해 주세요.")["kind"], "notice")
@@ -185,6 +259,27 @@ class ScreenTests(unittest.TestCase):
         self.assertTrue(any("서울 상권" in block.value for block in screen.info))
         self.assertEqual(len(screen.metric), 0)
         self.assertEqual(len(screen.exception), 0)
+        self.chat.assert_not_called()
+
+    def test_review_fixes_are_visible_on_screen(self):
+        screen = AppTest.from_file(str(app.Path(app.__file__)), default_timeout=30).run()
+        for question, expected in (
+            ("부산 사직동 카페 레시피를 알려 주세요.", "서울 밖"),
+            ("2026년 2분기 없는동의 카페와 제과점 매출을 비교해 주세요.", "업종을 하나로"),
+            ("2026년 4분기 청파동 카페 매출을 분석해 주세요.", "요청한 시점의 자료가 없습니다"),
+        ):
+            with self.subTest(question=question):
+                screen.text_area[0].set_value(question)
+                screen.button[0].click().run()
+                self.assertEqual(len(screen.exception), 0)
+                self.assertEqual(len(screen.metric), 0)
+                self.assertTrue(any(expected in block.value for block in screen.info))
+        screen.text_area[0].set_value("2024년 2분기는 참고만 하고, 2025년 4분기 청파동 카페 매출을 분석해 주세요.")
+        screen.button[0].click().run()
+        self.assertEqual(len(screen.exception), 0)
+        self.assertEqual(len(screen.metric), 3)
+        self.assertEqual(screen.metric[0].value, "2,833,570,000원")
+        self.assertTrue(any("배경으로 언급한 시점" in block.value for block in screen.info))
         self.chat.assert_not_called()
 
 

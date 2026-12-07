@@ -5,8 +5,10 @@ import csv
 import json
 import os
 import re
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 import streamlit as st
@@ -28,6 +30,7 @@ KEY_HELP = ".env 파일에 UPSTAGE_API_KEY=키 한 줄을 적고 저장합니다
 DATA_DIR = Path(__file__).resolve().parent / "data"
 QUESTION_EXAMPLE = "서울 용산구 청파동에 무인 카페를 열면 어떨까요? 다른 상권 한 곳과 비교해 주세요."
 TOPIC_HELP = "서울 상권·창업·지역 지도를 돕는 앱입니다. 상권 분석은 서울의 행정동과 업종을 함께 적어 주세요. 예: " + QUESTION_EXAMPLE
+INDUSTRY_HELP = "조회할 업종을 하나로 확인할 수 없거나 해당 업종 자료가 없습니다. 카페·제과점·편의점 등 업종 하나를 적어 주세요. " + TOPIC_HELP
 DISTRICTS = dict(zip(
     "11110 11140 11170 11200 11215 11230 11260 11290 11305 11320 11350 11380 11410 11440 11470 11500 11530 11545 11560 11590 11620 11650 11680 11710 11740".split(),
     "종로구 중구 용산구 성동구 광진구 동대문구 중랑구 성북구 강북구 도봉구 노원구 은평구 서대문구 마포구 양천구 강서구 구로구 금천구 영등포구 동작구 관악구 서초구 강남구 송파구 강동구".split(),
@@ -104,6 +107,66 @@ def find_industry(question, rows):
     return next(iter(found)) if len(found) == 1 else None
 
 
+def find_requested_periods(question, today=None):
+    """명시적인 참고·배경 시점은 제외하고 실제 요청의 연·분기를 묶습니다."""
+    today = today or datetime.now(ZoneInfo("Asia/Seoul")).date()
+    pattern = (
+        r"(?:(?P<year>(?<!\d)\d{4})\s*년|(?P<relative_year>올해|작년|지난해|전년|내년))"
+        r"(?:\s*(?:의\s*)?(?:(?P<quarter>[1-4])\s*분기|(?P<same_quarter>같은\s*분기)))?"
+        r"|(?P<quarter_only>(?<!\d)[1-4])\s*분기"
+    )
+    mentions = list(re.finditer(pattern, question))
+    periods = []
+    ignored_background = False
+    anchor_year, anchor_quarter = None, None
+    for index, match in enumerate(mentions):
+        end = mentions[index + 1].start() if index + 1 < len(mentions) else len(question)
+        following = re.split(r"[.!?\n;]", question[match.end():end], maxsplit=1)[0]
+        preceding = re.split(r"[.!?\n;,]", question[:match.start()])[-1]
+        # 참고만 하거나 읽은 기사, 과거 개업일 등은 분석 대상 시점이 아닙니다.
+        background_after = re.search(r"참고만|배경(?:으로|입니다|이고)|예시(?:로|입니다|이고)|읽었|봤|보았|창업했|개업했|오픈했|문을\s*열었", following)
+        background_before = re.search(r"(?:참고용|배경|예시)(?:\s*시점)?\s*[:：]?\s*$", preceding)
+        request_action = re.search(r"(?:분석|조회|비교|검토|확인)(?:해|하|을|를)|알려|보여", following)
+        if background_before or (background_after and (request_action is None or background_after.start() < request_action.start())):
+            ignored_background = True
+            continue
+
+        year = int(match["year"]) if match["year"] else None
+        quarter_text = match["quarter"] or match["quarter_only"]
+        quarter = int(quarter_text) if quarter_text else None
+        if match["relative_year"]:
+            offsets = {"올해": 0, "작년": -1, "지난해": -1, "전년": -1, "내년": 1}
+            # 앞에 분석 시점이 있으면 그 시점의 전년, 없으면 서울 기준 현재 연도입니다.
+            reference_year = today.year if match["relative_year"] == "올해" else anchor_year or today.year
+            year = reference_year + offsets[match["relative_year"]]
+        if match["same_quarter"]:
+            quarter = anchor_quarter or (today.month - 1) // 3 + 1
+        if match["quarter_only"]:
+            year = anchor_year
+        requested = (year, quarter)
+        if requested not in periods:
+            periods.append(requested)
+        anchor_year = year or anchor_year
+        anchor_quarter = quarter or anchor_quarter
+    return periods, ignored_background
+
+
+def period_notice(question, available_period):
+    periods, ignored_background = find_requested_periods(question)
+    available = (int(available_period[:4]), int(available_period[-1]))
+    unavailable = [
+        (year, quarter) for year, quarter in periods
+        if (year is not None and year != available[0]) or (quarter is not None and quarter != available[1])
+    ]
+    if unavailable:
+        labels = [
+            (f"{year}년 " if year is not None else "") + (f"{quarter}분기" if quarter is not None else "")
+            for year, quarter in unavailable
+        ]
+        return f"요청한 시점의 자료가 없습니다: {', '.join(label.strip() for label in labels)}. 현재는 {available[0]}년 {available[1]}분기 자료만 제공합니다.", ignored_background
+    return None, ignored_background
+
+
 def compare_values(target, other):
     comparisons = []
     for key, label, unit in (
@@ -151,22 +214,21 @@ def feature_1(text, use_solar=True):
     question = text.strip()
     if not question:
         return notice("입력 칸이 비어 있습니다. 지역과 업종을 적은 뒤 다시 누르세요.")
-    if re.search(r"레시피|만드는\s*(법|방법)|조리법", question):
-        return notice(TOPIC_HELP)
     cities = re.findall(r"(?<![가-힣])([가-힣]{2,}시)(?=[\s,.]|$)", question)
     outside_seoul = re.search(r"(?<![가-힣])(부산|인천|대구|광주|대전|울산|세종|제주|경기도|강원도|충청북도|충청남도|충북|충남|전라북도|전라남도|전북|전남|경상북도|경상남도|경북|경남)(?:광역시|특별자치시|특별자치도|도|시)?(?=에서|에|의|과|와|[\s,.(]|$)", question)
     if any(city not in {"서울시", "서울특별시"} for city in cities) or outside_seoul:
         return notice("서울 밖 지역의 자료는 제공하지 않습니다. " + TOPIC_HELP)
+    if re.search(r"레시피|조리법|(?:케이크|쿠키|빵|커피|음료|초콜릿|라떼)(?:을|를)?\s*만드는\s*(법|방법)", question):
+        return notice(TOPIC_HELP)
 
     metadata, rows = load_market_data()
     industry = find_industry(question, rows)
-    if industry is None and not re.search(r"상권|창업|매출|점포|유동|비교|입지|가게|열면|차리|개업|어떨", question):
-        return notice(TOPIC_HELP)
+    if industry is None:
+        return notice(INDUSTRY_HELP)
     period = metadata["period"]
-    years = re.findall(r"(20\d{2})\s*년", question)
-    quarters = re.findall(r"([1-4])\s*분기", question)
-    if any(year != period[:4] for year in years) or any(quarter != period[-1] for quarter in quarters):
-        return notice(f"요청한 시점의 자료가 없습니다. 현재는 {period[:4]}년 {period[-1]}분기 자료만 제공합니다.")
+    time_message, ignored_background = period_notice(question, period)
+    if time_message:
+        return notice(time_message)
     try:
         regions = find_regions(question, rows)
     except ValueError as error:
@@ -175,8 +237,6 @@ def feature_1(text, use_solar=True):
         return notice("조회할 서울 행정동을 찾지 못했습니다. 자치구와 행정동 이름을 확인해 주세요. " + TOPIC_HELP)
     if len(regions) > 2:
         return notice("한 번에 기준 행정동 한 곳과 비교 행정동 한 곳을 적어 주세요.")
-    if industry is None:
-        return notice("조회할 업종을 하나로 확인할 수 없거나 해당 업종 자료가 없습니다. 카페·제과점·편의점 등 업종 하나를 적어 주세요.")
     target = next((r for r in rows if r["code"] == regions[0] and r["industry"] == industry), None)
     if target is None:
         return notice("요청한 행정동·업종의 자료가 없습니다. 다른 행정동이나 업종으로 확인해 주세요.")
@@ -199,6 +259,8 @@ def feature_1(text, use_solar=True):
         f"{period[:4]}년 {period[-1]}분기 고정 자료입니다. 최신 현황이나 실시간 매출을 뜻하지 않습니다.",
         "비교 공간 단위는 행정동입니다. 개별 골목상권이나 가게의 실적과 다릅니다.",
     ]
+    if ignored_background:
+        limitations.append("참고용·배경으로 언급한 시점은 분석 대상에서 제외했습니다. 분석에 사용한 시점은 위 기준 분기입니다.")
     if any(word in question for word in ("무인", "애견", "스터디", "키즈")):
         limitations.append(f"요청한 세부 운영 형태를 구분한 자료가 없어 '{industry}' 전체 업종 자료를 대신 사용합니다. 무인 점포만의 매출·점포 수로 해석할 수 없습니다.")
     missing = [label for key, label in (("sales", "매출"), ("stores", "점포 수"), ("population", "유동 인구")) if target[key] is None or (other is not None and other[key] is None)]
