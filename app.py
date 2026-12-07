@@ -17,14 +17,14 @@ from dotenv import load_dotenv
 from solar import chat
 
 # 바꿀 자리: SYSTEM_PROMPT 와 생성 파라미터
-SYSTEM_PROMPT = """너는 서울 상권 창업 검토를 돕는 도우미다.
-제공된 검토 문장 중 창업 검토에 먼저 읽을 문장의 코드 순서를 정한다.
-새로운 수치, 지역, 업종, 사실이나 문장을 만들지 않는다.
-반드시 {"priority": ["코드", ...]} 형식의 JSON 객체만 반환한다.
-제공된 코드를 모두 한 번씩만 사용한다."""
+SYSTEM_PROMPT = """서울에서 창업 입지를 비교하는 사람이 읽을 순서대로 검토_문장의 코드를 정렬한다.
+두 행정동의 비교 수치를 먼저 배치한다. 매출과 점포 수를 함께 읽게 하고 유동 인구 바로 뒤에는 그 지표의 해석 한계를 둔다.
+비교 수치가 없는 항목은 비교 가능한 항목 뒤에 두고, 현장 확인 등 창업 검토 조언은 마지막에 둔다.
+입력에 있는 코드만 각각 한 번씩 사용한다. 수치나 문장을 새로 작성하지 않는다.
+priority 배열 하나를 담은 JSON 객체 한 줄만 반환한다. 설명과 마크다운은 생략한다."""
 MODEL = "solar-mini-4-5"
-TEMPERATURE = 0
-MAX_TOKENS = 500
+TEMPERATURE = 0.1
+MAX_TOKENS = 96
 
 KEY_HELP = ".env 파일에 UPSTAGE_API_KEY=키 한 줄을 적고 저장합니다. 배포한 앱은 Streamlit Secrets 에 같은 이름으로 넣습니다."
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -468,8 +468,8 @@ def show_analysis(report):
 # 바꿀 자리: 화면 글(탭 제목, 제목, 설명, 입력 칸 이름, 버튼 글자, 안내 문장)
 def main():
     load_dotenv(".env", override=True)
-    st.set_page_config(page_title="서울 상권 도우미", layout="wide")
-    st.title("서울 상권 도우미")
+    st.set_page_config(page_title="서울 창업 상권 비교", layout="wide")
+    st.title("서울 창업 상권 비교")
     st.write("서울의 행정동과 업종을 질문하면 공개 매출·점포 수·유동 인구를 조회하고 다른 행정동과 비교합니다.")
     st.caption("현재 제공 자료: 2025년 4분기. 최신 현황과 차이가 있을 수 있습니다.")
     with st.expander("질문 예시와 지원 범위"):
@@ -478,8 +478,8 @@ def main():
         st.write("자치구와 행정동 이름, 업종 하나를 적어 주세요. 별도 비교 지역이 없으면 점포 수 규모가 비슷한 행정동을 고릅니다.")
         st.write("무인 등 세부 운영 형태는 분리하지 않은 업종 전체 자료로 안내합니다.")
     with st.form("market_question"):
-        text = st.text_area("상권 분석 질문", placeholder=QUESTION_EXAMPLE, max_chars=2000)
-        submitted = st.form_submit_button("상권 분석하기", type="primary")
+        text = st.text_area("창업을 검토할 서울 행정동과 업종", placeholder=QUESTION_EXAMPLE, max_chars=2000)
+        submitted = st.form_submit_button("다른 동네와 상권 비교하기", type="primary")
     if submitted:
         # 빈 입력과 지원하지 않는 질문은 Solar를 호출하지 않습니다.
         st.session_state["analysis"] = run_feature(feature_1, text)
@@ -487,11 +487,11 @@ def main():
         show_analysis(st.session_state["analysis"])
 
     st.divider()
-    st.header("지역 지도와 상권 위치")
+    st.header("행정동별 상권 지도")
     st.write("서울의 행정동을 입력하면 외부 지도 위에 공식 상권 위치를 표시합니다.")
     with st.form("map_question"):
-        map_text = st.text_area("지도를 볼 지역 또는 질문", placeholder="서울 용산구 청파동의 지도와 상권 위치를 보여 주세요.", max_chars=1000)
-        map_submitted = st.form_submit_button("지도 보기")
+        map_text = st.text_area("지도에서 살펴볼 서울 행정동", placeholder="서울 용산구 청파동의 지도와 상권 위치를 보여 주세요.", max_chars=1000)
+        map_submitted = st.form_submit_button("상권 위치 보기")
     if map_submitted:
         st.session_state["map_result"] = feature_2(map_text)
     if st.session_state.get("map_result"):

@@ -313,7 +313,9 @@ class ScreenTests(unittest.TestCase):
     def test_launch_normal_empty_and_unrelated_inputs(self):
         screen = AppTest.from_file(str(app.Path(app.__file__)), default_timeout=30).run()
         self.assertEqual(len(screen.exception), 0)
-        self.assertEqual(screen.title[0].value, "서울 상권 도우미")
+        self.assertEqual(screen.title[0].value, "서울 창업 상권 비교")
+        self.assertEqual([field.label for field in screen.text_area], ["창업을 검토할 서울 행정동과 업종", "지도에서 살펴볼 서울 행정동"])
+        self.assertEqual([button.label for button in screen.button], ["다른 동네와 상권 비교하기", "상권 위치 보기"])
 
         screen.text_area[0].set_value(app.QUESTION_EXAMPLE)
         screen.button[0].click().run()
