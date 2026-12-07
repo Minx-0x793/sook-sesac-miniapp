@@ -117,13 +117,19 @@ def is_recipe_request(question):
 def is_outside_seoul(question):
     """서울 밖 지역의 정식 이름·약칭·조사·붙여 쓴 구·군을 확인합니다."""
     region_names = r"부산|인천|대구|광주|대전|울산|세종|제주|경기도|강원도|충청북도|충청남도|충북|충남|전라북도|전라남도|전북|전남|경상북도|경상남도|경북|경남"
+    # '시'로 끝나는 일반 단어(반드시 등)와 구별하기 위해 실제 시 이름을 사용합니다.
+    cities = (
+        r"수원|용인|고양|화성|성남|부천|남양주|안산|평택|안양|시흥|파주|김포|의정부|"
+        r"하남|광명|군포|양주|오산|이천|안성|구리|포천|의왕|여주|동두천|과천|"
+        r"춘천|원주|강릉|동해|태백|속초|삼척|청주|충주|제천|천안|공주|보령|아산|서산|논산|계룡|당진|"
+        r"전주|군산|익산|정읍|남원|김제|목포|여수|순천|나주|광양|포항|경주|김천|안동|구미|영주|영천|"
+        r"상주|문경|경산|창원|진주|통영|사천|김해|밀양|거제|양산|서귀포"
+    )
     suffix = r"(?:광역시|특별자치시|특별자치도|특별시|도|시)?"
     ending = r"(?:[\s,.?!()]|$|(?:에서|에|의|과|와|은|는|도|을|를|이|가)(?=[\s,.?!()]|$))"
     boundary = r"(?=" + ending + r"|[가-힣]+(?:구|군)(?=" + ending + r"))"
-    if re.search(r"(?<![가-힣])(?:" + region_names + ")" + suffix + boundary, question):
-        return True
-    cities = re.findall(r"(?<![가-힣])([가-힣]{2,}시)(?=[\s,.]|$)", question)
-    return any(city not in {"서울시", "서울특별시"} for city in cities)
+    outside = rf"(?:(?:{region_names}){suffix}|(?:{cities})시)"
+    return bool(re.search(r"(?<![가-힣])" + outside + boundary, question))
 
 
 def find_requested_periods(question, today=None):
@@ -136,6 +142,7 @@ def find_requested_periods(question, today=None):
     )
     mentions = list(re.finditer(pattern, question))
     periods = []
+    interpretations = []
     ignored_background = False
     anchor_year, anchor_quarter = None, None
     for index, match in enumerate(mentions):
@@ -160,6 +167,14 @@ def find_requested_periods(question, today=None):
             year = reference_year + offsets[match["relative_year"]]
         if match["same_quarter"]:
             quarter = anchor_quarter or (today.month - 1) // 3 + 1
+        if match["relative_year"]:
+            basis = (f"앞서 요청한 {reference_year}년" if anchor_year and match["relative_year"] != "올해"
+                     else f"질문일의 서울 기준 연도({today.year}년)")
+            resolved = f"{year}년" + (f" {quarter}분기" if quarter else "")
+            detail = f"‘{match.group().strip()}’의 기준은 {basis}이며, 조회 시점은 {resolved}입니다."
+            if match["same_quarter"] and anchor_quarter is None:
+                detail += f" ‘같은 분기’의 기준은 질문일의 {quarter}분기입니다."
+            interpretations.append(detail)
         if match["quarter_only"]:
             year = anchor_year
         requested = (year, quarter)
@@ -167,11 +182,11 @@ def find_requested_periods(question, today=None):
             periods.append(requested)
         anchor_year = year or anchor_year
         anchor_quarter = quarter or anchor_quarter
-    return periods, ignored_background
+    return periods, ignored_background, interpretations
 
 
 def period_notice(question, available_period):
-    periods, ignored_background = find_requested_periods(question)
+    periods, ignored_background, notes = find_requested_periods(question)
     available = (int(available_period[:4]), int(available_period[-1]))
     unavailable = [
         (year, quarter) for year, quarter in periods
@@ -182,8 +197,11 @@ def period_notice(question, available_period):
             (f"{year}년 " if year is not None else "") + (f"{quarter}분기" if quarter is not None else "")
             for year, quarter in unavailable
         ]
-        return f"요청한 시점의 자료가 없습니다: {', '.join(label.strip() for label in labels)}. 현재는 {available[0]}년 {available[1]}분기 자료만 제공합니다.", ignored_background
-    return None, ignored_background
+        message = f"요청한 시점의 자료가 없습니다: {', '.join(label.strip() for label in labels)}. 현재는 {available[0]}년 {available[1]}분기 자료만 제공합니다."
+        return " ".join([message, *notes]), []
+    if ignored_background:
+        notes.append("참고용·배경으로 언급한 시점은 분석 대상에서 제외했습니다. 분석에 사용한 시점은 위 기준 분기입니다.")
+    return None, notes
 
 
 def compare_values(target, other):
@@ -243,7 +261,7 @@ def feature_1(text, use_solar=True):
     if industry is None:
         return notice(INDUSTRY_HELP)
     period = metadata["period"]
-    time_message, ignored_background = period_notice(question, period)
+    time_message, period_notes = period_notice(question, period)
     if time_message:
         return notice(time_message)
     try:
@@ -276,8 +294,7 @@ def feature_1(text, use_solar=True):
         f"{period[:4]}년 {period[-1]}분기 고정 자료입니다. 최신 현황이나 실시간 매출을 뜻하지 않습니다.",
         "비교 공간 단위는 행정동입니다. 개별 골목상권이나 가게의 실적과 다릅니다.",
     ]
-    if ignored_background:
-        limitations.append("참고용·배경으로 언급한 시점은 분석 대상에서 제외했습니다. 분석에 사용한 시점은 위 기준 분기입니다.")
+    limitations.extend(period_notes)
     if any(word in question for word in ("무인", "애견", "스터디", "키즈")):
         limitations.append(f"요청한 세부 운영 형태를 구분한 자료가 없어 '{industry}' 전체 업종 자료를 대신 사용합니다. 무인 점포만의 매출·점포 수로 해석할 수 없습니다.")
     missing = [label for key, label in (("sales", "매출"), ("stores", "점포 수"), ("population", "유동 인구")) if target[key] is None or (other is not None and other[key] is None)]
@@ -334,9 +351,7 @@ def feature_2(text):
     help_text = "서울 지역의 지도와 상권 위치를 보여 드립니다. 예: 서울 용산구 청파동의 지도와 상권 위치를 보여 주세요."
     if not question:
         return notice("지도 입력 칸이 비어 있습니다. 서울의 자치구와 행정동을 적어 주세요.")
-    cities = re.findall(r"(?<![가-힣])([가-힣]{2,}시)(?=[\s,.]|$)", question)
-    outside = re.search(r"(?<![가-힣])(부산|인천|대구|광주|대전|울산|세종|제주|경기도|강원도|충청북도|충청남도|충북|충남|전라북도|전라남도|전북|전남|경상북도|경상남도|경북|경남)(?:광역시|특별자치시|특별자치도|도|시)?(?=에서|에|의|과|와|[\s,.(]|$)", question)
-    if outside or any(city not in {"서울시", "서울특별시"} for city in cities):
+    if is_outside_seoul(question):
         return notice("서울 밖 지역의 지도 자료는 제공하지 않습니다. " + help_text)
     bare_region = re.fullmatch(r"(?:서울(?:특별시|시)?\s*)?(?:[가-힣]+구\s*)?[가-힣0-9·.]+동", question)
     if re.search(r"레시피|조리법|만드는\s*(법|방법)", question) or (not bare_region and not re.search(r"지도|상권|위치|맵", question)):

@@ -68,6 +68,7 @@ class MarketAnalysisTests(unittest.TestCase):
     def test_empty_and_whitespace_do_not_read_data_or_call_solar(self):
         with patch("app.load_market_data") as data:
             for text in ("", "   ", "\n\t"):
+                self.assertFalse(app.is_recipe_request(text))
                 self.assertIn("비어", self.analyze(text)["message"])
             data.assert_not_called()
         self.chat.assert_not_called()
@@ -222,7 +223,24 @@ class MarketAnalysisTests(unittest.TestCase):
             ("작년에 창업했어요. 2025년 4분기 매출을 분석해 주세요.", [(2025, 4)], True),
         ):
             with self.subTest(question=question):
-                self.assertEqual(app.find_requested_periods(question, today=date(2026, 12, 7)), (expected, ignored))
+                periods, background, _ = app.find_requested_periods(question, today=date(2026, 12, 7))
+                self.assertEqual((periods, background), (expected, ignored))
+
+    def test_relative_year_basis_in_results_and_notices(self):
+        with patch("app.datetime") as clock:
+            clock.now.return_value.date.return_value = date(2026, 12, 7)
+            for word in ("작년", "전년", "지난해"):
+                with self.subTest(word=word):
+                    report = self.analyze(f"{word} 청파동 카페 매출")
+                    self.assertIn(f"‘{word}’의 기준은 질문일의 서울 기준 연도(2026년)이며, 조회 시점은 2025년입니다.", report["limitations"])
+            message = self.analyze("내년 청파동 카페 매출")["message"]
+            self.assertIn("질문일의 서울 기준 연도(2026년)", message)
+            self.assertIn("조회 시점은 2027년", message)
+            message = self.analyze("2025년 4분기와 전년 같은 분기 청파동 카페 매출")["message"]
+            self.assertIn("앞서 요청한 2025년", message)
+            self.assertIn("조회 시점은 2024년 4분기", message)
+            report = self.analyze("작년에 창업했어요. 청파동 카페 매출을 알려 주세요.")
+            self.assertFalse(any("질문일" in note for note in report["limitations"]))
 
     def test_ambiguous_dong_requires_district(self):
         self.assertEqual(self.analyze("신사동 카페 상권을 분석해 주세요.")["kind"], "notice")
@@ -317,6 +335,25 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(len(screen.metric), 0)
         self.assertEqual(len(screen.exception), 0)
         self.chat.assert_not_called()
+
+    def test_seoul_questions_with_adverbs_and_outside_cities_in_both_forms(self):
+        screen = AppTest.from_file(str(app.Path(app.__file__)), default_timeout=30).run()
+        for index, question in enumerate((
+            "서울시 청파동 카페 매출을 반드시 확인해 주세요.",
+            "서울특별시 청파동 지도를 반드시 보여 주세요.",
+        )):
+            screen.text_area[index].set_value(question)
+            screen.button[index].click().run()
+            self.assertFalse(screen.exception)
+            if index == 0:
+                self.assertEqual(len(screen.metric), 3)
+            else:
+                self.assertTrue(any("청파동 지도" in title.value for title in screen.subheader))
+            screen.text_area[index].set_value(question + " 수원시와 비교해 주세요.")
+            screen.button[index].click().run()
+            self.assertFalse(screen.exception)
+            expected = "서울 밖 지역의 지도 자료" if index == 1 else "서울 밖 지역의 자료"
+            self.assertTrue(any(expected in note.value for note in screen.info))
 
     def test_review_fixes_are_visible_on_screen(self):
         screen = AppTest.from_file(str(app.Path(app.__file__)), default_timeout=30).run()
