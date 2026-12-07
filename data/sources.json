@@ -1,0 +1,24 @@
+{
+  "period": "20254",
+  "collected_on": "2026-12-07",
+  "provider": "서울신용보증재단 · 서울시 상권분석서비스",
+  "market_rows": 35317,
+  "population_rows": 425,
+  "sources": {
+    "sales": {
+      "url": "https://data.seoul.go.kr/dataList/OA-22175/S/1/datasetView.do",
+      "original_file": "서울시 상권분석서비스(추정매출-행정동)_2025년.zip",
+      "original_sha256": "caf8596c91ea8865bbb1fbcf940997550452e2b4de9cff8649f663972a90b279"
+    },
+    "stores": {
+      "url": "https://data.seoul.go.kr/dataList/OA-22172/S/1/datasetView.do",
+      "original_file": "서울시 상권분석서비스(점포-행정동)_2025년.zip",
+      "original_sha256": "1eb65713ac04861ac54a765984e9a9072e55288fd1c715409f3cce22782d2e69"
+    },
+    "population": {
+      "url": "https://data.seoul.go.kr/dataList/OA-22178/S/1/datasetView.do",
+      "original_file": "서울시 상권분석서비스(길단위인구-행정동).csv",
+      "original_sha256": "b65f117b1cb17809d664a672cc297c9f375b048addda6ac538d82a71529f906b"
+    }
+  }
+}

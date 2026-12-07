@@ -1,0 +1,192 @@
+"""실제 공개 자료·예외 입력·Solar 응답 검증과 화면 동작을 확인합니다.
+
+실행: uv run python -m unittest discover -s tests -v
+실제 Solar 호출과 비밀 설정 파일 읽기는 수행하지 않습니다.
+"""
+
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import requests
+from streamlit.testing.v1 import AppTest
+
+import app
+
+
+class MarketAnalysisTests(unittest.TestCase):
+    def setUp(self):
+        self.key_patch = patch.dict(os.environ, {"UPSTAGE_API_KEY": ""})
+        self.key_patch.start()
+        self.chat_patch = patch("app.chat")
+        self.chat = self.chat_patch.start()
+
+    def tearDown(self):
+        self.chat_patch.stop()
+        self.key_patch.stop()
+
+    def analyze(self, question=app.QUESTION_EXAMPLE):
+        return app.feature_1(question)
+
+    def test_normal_question_uses_verified_public_figures(self):
+        report = self.analyze()
+        self.assertEqual(report["kind"], "analysis")
+        self.assertEqual(report["target"]["name"], "청파동")
+        self.assertEqual(report["target"]["industry"], "커피-음료")
+        self.assertEqual(report["target"]["sales"], 2833570000)
+        self.assertEqual(report["target"]["stores"], 97)
+        self.assertEqual(report["target"]["population"], 7206085)
+        self.assertTrue(any("세부 운영 형태" in message for message in report["limitations"]))
+        self.chat.assert_not_called()
+
+    def test_comparison_uses_same_period_and_industry(self):
+        report = self.analyze()
+        self.assertEqual(report["other"]["name"], "남영동")
+        self.assertEqual(report["target"]["industry"], report["other"]["industry"])
+        self.assertEqual(report["target"]["period"], report["other"]["period"])
+        self.assertNotEqual(report["target"]["code"], report["other"]["code"])
+        sales = report["comparisons"][0]
+        self.assertEqual(sales["difference"], -1577478423)
+        self.assertAlmostEqual(sales["percentage"], -35.7619838126)
+
+    def test_explicit_comparison_region(self):
+        report = self.analyze("서울 용산구 청파동과 한남동의 카페 상권을 비교해 주세요.")
+        self.assertEqual(report["other"]["name"], "한남동")
+
+    def test_simple_region_and_industry_are_accepted(self):
+        self.assertEqual(self.analyze("용산구 청파동 카페")["kind"], "analysis")
+
+    def test_sources_period_and_units_are_available(self):
+        report = self.analyze()
+        self.assertEqual(report["metadata"]["period"], "20254")
+        self.assertEqual(set(report["metadata"]["sources"]), {"sales", "stores", "population"})
+        self.assertEqual([r["unit"] for r in report["comparisons"]], ["원", "개", "명"])
+        self.assertTrue(all(s["url"].startswith("https://data.seoul.go.kr/") for s in report["metadata"]["sources"].values()))
+
+    def test_empty_and_whitespace_do_not_read_data_or_call_solar(self):
+        with patch("app.load_market_data") as data:
+            for text in ("", "   ", "\n\t"):
+                self.assertIn("비어", self.analyze(text)["message"])
+            data.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_unrelated_question_is_redirected(self):
+        report = self.analyze("초콜릿 케이크 만드는 방법을 알려 주세요.")
+        self.assertEqual(report["kind"], "notice")
+        self.assertIn("서울 상권", report["message"])
+        self.assertIn("예:", report["message"])
+        self.chat.assert_not_called()
+
+    def test_unavailable_region_industry_or_period_is_not_fabricated(self):
+        for question in (
+            "서울 없는동에서 카페 창업을 검토해 주세요.",
+            "청파동 우주선 제조업 창업을 검토해 주세요.",
+            "2026년 4분기 청파동 카페 상권을 비교해 주세요.",
+            "2025년 2분기 청파동 카페 상권을 비교해 주세요.",
+            "용산구 청파동과 없는동의 카페 상권을 비교해 주세요.",
+        ):
+            with self.subTest(question=question):
+                self.assertEqual(self.analyze(question)["kind"], "notice")
+        self.chat.assert_not_called()
+
+    def test_non_seoul_region_with_same_dong_name_is_rejected(self):
+        self.assertIn("서울 밖", self.analyze("부산 사직동 카페 창업을 검토해 주세요.")["message"])
+
+    def test_ambiguous_dong_requires_district(self):
+        self.assertEqual(self.analyze("신사동 카페 상권을 분석해 주세요.")["kind"], "notice")
+        report = self.analyze("서울 강남구 신사동 카페 상권을 분석해 주세요.")
+        self.assertEqual(report["target"]["district"], "강남구")
+
+    def test_missing_values_stay_missing_and_zero_is_not_divided(self):
+        left = {"sales": None, "stores": 1, "population": 0}
+        right = {"sales": 50, "stores": 0, "population": None}
+        items = app.compare_values(left, right)
+        self.assertIsNone(items[0]["difference"])
+        self.assertEqual(items[1]["difference"], 1)
+        self.assertIsNone(items[1]["percentage"])
+        self.assertIsNone(items[2]["difference"])
+        self.assertEqual(app.format_value(None, "원"), "자료 없음")
+
+    def test_missing_metrics_and_comparison_have_explicit_limits(self):
+        metadata, rows = app.load_market_data()
+        only = [dict(next(r for r in rows if r["code"] == "11170555" and r["industry"] == "커피-음료"))]
+        only[0]["sales"] = None
+        with patch("app.load_market_data", return_value=(metadata, only)):
+            report = self.analyze()
+        self.assertIsNone(report["target"]["sales"])
+        self.assertIsNone(report["other"])
+        self.assertEqual(report["comparisons"], [])
+        self.assertTrue(any("비교 상권 자료가 없어" in text for text in report["limitations"]))
+
+    def test_solar_only_selects_existing_verified_sentences(self):
+        baseline = self.analyze()
+        codes = ["population_limit", "review", "population", "stores", "sales"]
+        self.chat.return_value = {"choices": [{"message": {"content": json.dumps({"priority": codes})}}]}
+        with patch.dict(os.environ, {"UPSTAGE_API_KEY": "테스트용"}):
+            report = self.analyze()
+        self.assertEqual(report["insights"], baseline["insights"][::-1])
+        self.chat.assert_called_once()
+        self.assertEqual(self.chat.call_args.kwargs["model"], app.MODEL)
+
+    def test_invalid_or_injected_solar_output_keeps_verified_results(self):
+        baseline = self.analyze()
+        for content in ('{"priority": ["가짜 수치"]}', '매출은 임의의 수치입니다.', '{"priority": [null]}'):
+            self.chat.return_value = {"choices": [{"message": {"content": content}}]}
+            with patch.dict(os.environ, {"UPSTAGE_API_KEY": "테스트용"}):
+                report = self.analyze()
+            self.assertEqual(report["insights"], baseline["insights"])
+            self.assertNotIn("가짜", " ".join(report["insights"]))
+
+    def test_solar_connection_failure_keeps_data_and_calculations(self):
+        self.chat.side_effect = requests.ConnectionError()
+        with patch.dict(os.environ, {"UPSTAGE_API_KEY": "테스트용"}):
+            report = self.analyze()
+        self.assertEqual(report["target"]["sales"], 2833570000)
+        self.assertEqual(len(report["comparisons"]), 3)
+        self.assertIn("계속 제공합니다", report["solar_status"])
+
+
+class ScreenTests(unittest.TestCase):
+    def setUp(self):
+        self.key_patch = patch.dict(os.environ, {"UPSTAGE_API_KEY": ""})
+        self.dotenv_patch = patch("dotenv.load_dotenv")
+        self.chat_patch = patch("solar.chat")
+        self.key_patch.start()
+        self.dotenv_patch.start()
+        self.chat = self.chat_patch.start()
+
+    def tearDown(self):
+        self.chat_patch.stop()
+        self.dotenv_patch.stop()
+        self.key_patch.stop()
+
+    def test_launch_normal_empty_and_unrelated_inputs(self):
+        screen = AppTest.from_file(str(app.Path(app.__file__)), default_timeout=30).run()
+        self.assertEqual(len(screen.exception), 0)
+        self.assertEqual(screen.title[0].value, "서울 상권 도우미")
+
+        screen.text_area[0].set_value(app.QUESTION_EXAMPLE)
+        screen.button[0].click().run()
+        self.assertEqual(len(screen.exception), 0)
+        self.assertEqual(len(screen.metric), 3)
+        self.assertEqual(screen.metric[0].value, "2,833,570,000원")
+        self.assertEqual(len(screen.table), 1)
+        self.assertTrue(any("출처" in block.label for block in screen.expander))
+        self.assertTrue(any("차이율 =" in block.value for block in screen.caption))
+
+        screen.text_area[0].set_value("  ")
+        screen.button[0].click().run()
+        self.assertTrue(any("비어" in block.value for block in screen.info))
+        self.assertEqual(len(screen.metric), 0)
+
+        screen.text_area[0].set_value("초콜릿 케이크 만드는 방법을 알려 주세요.")
+        screen.button[0].click().run()
+        self.assertTrue(any("서울 상권" in block.value for block in screen.info))
+        self.assertEqual(len(screen.metric), 0)
+        self.assertEqual(len(screen.exception), 0)
+        self.chat.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
