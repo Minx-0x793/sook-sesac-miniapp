@@ -1,18 +1,11 @@
-# Solar 를 호출하는 chat 함수입니다. 2일차 노트북의 chat 함수와 같습니다.
-# 키는 호출할 때마다 환경 변수 UPSTAGE_API_KEY 에서 읽습니다.
-# 내 컴퓨터에서는 app.py 가 .env 를 읽어 두고, 배포한 앱에서는 Streamlit Secrets 의 값이 들어옵니다.
-import os
+"""상권 분석과 채점에서 사용하는 LangChain Solar 호출입니다."""
 
-import requests
-
-URL = "https://api.upstage.ai/v1/chat/completions"
+from langchain_upstage import ChatUpstage
 
 
-def chat(messages, model="solar-mini-4-5", **settings):
-    # messages 를 보내고 응답 JSON 전체(result)를 돌려줍니다. settings 에는 temperature 같은 파라미터가 들어갑니다
-    headers = {"Authorization": "Bearer " + os.getenv("UPSTAGE_API_KEY", "")}
-    body = {"model": model, "messages": messages, **settings}
-    response = requests.post(URL, headers=headers, json=body)
-    response.raise_for_status()
-    result = response.json()
-    return result
+def chat(messages, *, schema, model="solar-mini-4-5", **settings):
+    llm = ChatUpstage(model=model, base_url="https://api.upstage.ai/v1", **settings)
+    response = llm.with_structured_output(schema, include_raw=True).invoke(messages)
+    if response["parsed"] is None:
+        raise ValueError("요청한 형식의 Solar 응답을 확인할 수 없습니다.")
+    return response["parsed"]

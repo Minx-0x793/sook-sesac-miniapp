@@ -8,9 +8,11 @@ import re
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
-import requests
+from openai import APIError, APIStatusError
+from pydantic import BaseModel, Field
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -21,7 +23,7 @@ SYSTEM_PROMPT = """서울에서 창업 입지를 비교하는 사람이 읽을 �
 두 행정동의 비교 수치를 먼저 배치한다. 매출과 점포 수를 함께 읽게 하고 유동 인구 바로 뒤에는 그 지표의 해석 한계를 둔다.
 비교 수치가 없는 항목은 비교 가능한 항목 뒤에 두고, 현장 확인 등 창업 검토 조언은 마지막에 둔다.
 입력에 있는 코드만 각각 한 번씩 사용한다. 수치나 문장을 새로 작성하지 않는다.
-priority 배열 하나를 담은 JSON 객체 한 줄만 반환한다. 설명과 마크다운은 생략한다."""
+priority에는 검토 문장의 코드를 읽을 순서대로 담는다."""
 MODEL = "solar-mini-4-5"
 TEMPERATURE = 0.1
 MAX_TOKENS = 96
@@ -42,6 +44,14 @@ INDUSTRY_ALIASES = {
     "일식당": "일식음식점", "분식집": "분식전문점", "미용실": "미용실",
     "편의점": "편의점", "세탁소": "세탁소", "피시방": "PC방", "PC방": "PC방",
 }
+
+
+class ReviewOrder(BaseModel):
+    """이번 상권 분석에서 보여 줄 검토 문장의 순서."""
+
+    priority: list[Literal["sales", "stores", "population", "population_limit", "review"]] = Field(
+        description="입력에 포함된 검토 코드만 각각 한 번씩 읽을 순서대로 나열합니다."
+    )
 
 
 @lru_cache(maxsize=1)
@@ -310,18 +320,18 @@ def feature_1(text, use_solar=True):
     solar_status = "기본 검토 순서로 표시합니다."
     if use_solar and os.getenv("UPSTAGE_API_KEY"):
         try:
-            result = chat([
+            order = chat([
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps({"검토_문장": insights}, ensure_ascii=False)},
-            ], model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS)
-            priority = json.loads(result["choices"][0]["message"]["content"])["priority"]
-            if not isinstance(priority, list) or any(not isinstance(code, str) for code in priority) or len(priority) != len(insights) or set(priority) != set(insights):
+            ], schema=ReviewOrder, model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS)
+            priority = order.priority
+            if len(priority) != len(insights) or set(priority) != set(insights):
                 raise ValueError("검토 코드가 일치하지 않습니다.")
             insights = {code: insights[code] for code in priority}
             solar_status = "Solar가 검토 항목의 우선순위를 정했습니다."
-        except requests.RequestException as error:
+        except APIError as error:
             solar_status = error_text(error) + " 수치와 기본 검토 결과는 계속 제공합니다."
-        except (KeyError, IndexError, TypeError, ValueError):
+        except ValueError:
             solar_status = "AI 검토 순서를 확인할 수 없어 기본 검토 순서로 표시합니다."
     return {
         "kind": "analysis", "metadata": metadata, "target": target, "other": other,
@@ -404,8 +414,8 @@ def show_map(report):
 
 def error_text(error):
     # 호출 실패를 상태 코드별 한글 안내로 바꿉니다
-    if isinstance(error, requests.HTTPError):
-        code = error.response.status_code if error.response is not None else None
+    if isinstance(error, APIStatusError):
+        code = error.status_code
         if code == 401:
             return "키가 맞지 않습니다(401). .env 의 UPSTAGE_API_KEY 를 확인합니다. 배포한 앱은 Streamlit Secrets 를 확인합니다."
         if code == 403:

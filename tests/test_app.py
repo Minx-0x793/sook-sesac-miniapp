@@ -4,13 +4,13 @@
 실제 Solar 호출과 비밀 설정 파일 읽기는 수행하지 않습니다.
 """
 
-import json
 import os
 import unittest
 from datetime import date
 from unittest.mock import patch
 
-import requests
+import httpx
+from openai import APIConnectionError
 from streamlit.testing.v1 import AppTest
 
 import app
@@ -271,24 +271,32 @@ class MarketAnalysisTests(unittest.TestCase):
     def test_solar_only_selects_existing_verified_sentences(self):
         baseline = self.analyze()
         codes = ["population_limit", "review", "population", "stores", "sales"]
-        self.chat.return_value = {"choices": [{"message": {"content": json.dumps({"priority": codes})}}]}
+        self.chat.return_value = app.ReviewOrder(priority=codes)
         with patch.dict(os.environ, {"UPSTAGE_API_KEY": "테스트용"}):
             report = self.analyze()
         self.assertEqual(report["insights"], baseline["insights"][::-1])
         self.chat.assert_called_once()
         self.assertEqual(self.chat.call_args.kwargs["model"], app.MODEL)
+        self.assertIs(self.chat.call_args.kwargs["schema"], app.ReviewOrder)
 
     def test_invalid_or_injected_solar_output_keeps_verified_results(self):
         baseline = self.analyze()
-        for content in ('{"priority": ["가짜 수치"]}', '매출은 임의의 수치입니다.', '{"priority": [null]}'):
-            self.chat.return_value = {"choices": [{"message": {"content": content}}]}
+        for codes in (["review"], ["sales", "stores", "population", "review", "review"]):
+            self.chat.return_value = app.ReviewOrder(priority=codes)
             with patch.dict(os.environ, {"UPSTAGE_API_KEY": "테스트용"}):
                 report = self.analyze()
             self.assertEqual(report["insights"], baseline["insights"])
-            self.assertNotIn("가짜", " ".join(report["insights"]))
+            self.assertIn("기본 검토 순서", report["solar_status"])
+
+        with self.assertRaises(ValueError):
+            app.ReviewOrder(priority=["가짜 수치"])
+        self.chat.side_effect = ValueError("응답 형식 오류")
+        with patch.dict(os.environ, {"UPSTAGE_API_KEY": "테스트용"}):
+            report = self.analyze()
+        self.assertEqual(report["insights"], baseline["insights"])
 
     def test_solar_connection_failure_keeps_data_and_calculations(self):
-        self.chat.side_effect = requests.ConnectionError()
+        self.chat.side_effect = APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
         with patch.dict(os.environ, {"UPSTAGE_API_KEY": "테스트용"}):
             report = self.analyze()
         self.assertEqual(report["target"]["sales"], 2833570000)

@@ -16,7 +16,7 @@
 | 4일차 오전 | `AGENTS.md` | 맨 아래에 README 자동 기록 규칙을 붙입니다 |
 | 4일차 오전 | `requirements.md` | 기획 정리, 요구사항 체크리스트, 테스트 입력 4개를 적습니다 |
 | 4일차 오전, 오후 | `app.py` | Codex 에 요청해 핵심 기능 2개를 만들고, "바꿀 자리" 주석 세 곳을 내 주제에 맞게 바꿉니다 |
-| 읽기만 | `solar.py` | Solar 를 호출하는 chat 함수입니다(2일차 노트북과 같음) |
+| STEP 2 | `solar.py` | `chat()`이 ChatUpstage로 Solar를 호출하고 검증된 구조화 응답을 반환합니다. |
 | 읽기만 | `.github/workflows/ai-review.yml`, `.github/scripts/ai_review.py` | push 할 때마다 바뀐 .py 파일과 `requirements.md` 를 Solar 에 보내 AI 코드 리뷰 댓글을 답니다. 고치지 않습니다 |
 
 ## 핵심 기능 1 사용법과 데이터
@@ -70,6 +70,16 @@
 
 지도 기능은 Solar나 별도 인증키를 사용하지 않습니다. 빈 입력·주제 밖 입력·서울 밖 지역·동명이 있는 지역·없는 지역은 안내하고, 상권 위치가 없으면 행정동 중심만 표시합니다. 외부 지도와 표시 도구는 인터넷 연결이 필요하며, 로딩 실패 안내와 외부 지도 링크를 제공합니다.
 
+## STEP 2 기법 적용
+
+**적용한 기법은 Pydantic 스키마를 이용한 구조화 출력입니다.** 기존에는 Solar에 JSON 텍스트를 요청하고 앱이 문자열을 직접 해석했습니다. 이제 모델에 필요한 필드와 허용값을 함께 보내고, 검증을 통과한 응답을 사용합니다.
+
+| 적용한 곳 | 달라진 점 |
+|---|---|
+| `solar.py`의 `chat()` | 직접 HTTP 요청을 보내던 코드를 LangChain의 `ChatUpstage` 호출로 바꿨습니다. 호출자가 넘긴 스키마를 `with_structured_output()`에 연결합니다. |
+| `app.py`의 `feature_1()` | `ReviewOrder` 스키마로 검토 문장 코드의 표시 순서를 받습니다. 예를 들어 청파동 카페를 비교할 때, 매출·점포 수·유동 인구·인구 해석 한계·창업 조언 중 이번에 준비된 코드가 각각 한 번씩 있는지 확인한 뒤 기존 문장을 정렬합니다. 누락·중복 또는 호출 실패 시 계산된 수치와 기본 순서를 표시합니다. |
+| `test_app.py`의 `judge()` | 같은 호출 함수에 `JudgeResult` 스키마를 넘겨 ‘예’ 또는 ‘아니요’와 한 문장 근거를 받습니다. 응답 형식을 확인할 수 없으면 ‘판정 불가’로 기록합니다. |
+
 ## 제출할 내용
 
 아래 칸을 내 말로 채웁니다. 12-07(월) 마감 점검 전에 채워 push 하고, 12-08(화)까지 보완합니다.
@@ -86,21 +96,17 @@ app.py의 스트림릿 화면에서 서울 행정동과 업종을 입력해 상�
 
 ### 핵심 AI 코드
 
-result = chat([
+```python
+order = chat([
     {"role": "system", "content": SYSTEM_PROMPT},
     {"role": "user", "content": json.dumps({"검토_문장": insights}, ensure_ascii=False)},
-], model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS)
+], schema=ReviewOrder, model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS)
 
-priority = json.loads(result["choices"][0]["message"]["content"])["priority"]
-if (
-    not isinstance(priority, list)
-    or any(not isinstance(code, str) for code in priority)
-    or len(priority) != len(insights)
-    or set(priority) != set(insights)
-):
+priority = order.priority
+if len(priority) != len(insights) or set(priority) != set(insights):
     raise ValueError("검토 코드가 일치하지 않습니다.")
-
 insights = {code: insights[code] for code in priority}
+```
 
 ### 테스트 결과
 
@@ -173,3 +179,4 @@ Codex 가 파일을 바꿀 때마다 아래 표에 한 줄씩 더합니다(AGENT
 | 2026-12-07 | 제목·입력 칸·버튼을 창업 상권 비교와 지도에 맞게 변경 | app.py, tests/test_app.py, README.md | 화면 문구와 지도 사용법을 갱신하고 화면 테스트에 새 입력 칸과 버튼 이름을 반영함 |
 | 2026-12-07 | 화면을 거치지 않고 요구사항 입력 1·2·4번을 Solar로 채점하고 실행 기록 누적 | test_app.py, test_log.md, README.md | 기능 반환값의 판정과 한 줄 근거를 표로 출력·기록하는 실행 파일을 추가함. 첫 실행에서는 인증 환경 변수가 없어 세 건 모두 판정 불가로 기록함 |
 | 2026-12-07 | Streamlit에서는 동작한 인증이 테스트에서 누락된 원인 확인 | test_app.py, test_log.md, README.md | 테스트 실행 시 프로젝트 인증 설정을 불러오도록 수정하고 실제 Solar 판정 세 건을 로그에 추가함 |
+| 2026-12-13 | STEP 2 구조화 출력을 상권 분석에 적용 | solar.py, app.py, test_app.py, tests/test_app.py, pyproject.toml, uv.lock, README.md | Solar 호출을 ChatUpstage로 전환하고 검토 순서와 채점 결과를 Pydantic 스키마로 검증하도록 변경함 |
